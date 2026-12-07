@@ -168,7 +168,7 @@ with st.sidebar:
     with st.expander("Import entries from a workbook"):
         st.caption("Pulls the rows and their screenshots out of a filled report, e.g. to continue a half-done month.")
         imp = st.file_uploader("Workbook to import", type=["xlsx"], key="imp")
-        replace = st.checkbox("Replace current entries (otherwise add to them)", value=False)
+        replace = st.checkbox("Replace current entries (otherwise add to them)", value=True)
         if imp is not None and st.button("Import"):
             new, warns = core.import_workbook(store, imp.getvalue())
             cur = [] if replace else store.load()
