@@ -275,7 +275,7 @@ def check_entries(entries: list[dict], month: str) -> list[tuple[str, str]]:
             issues.append((eid, "fine (KM) is empty"))
         if not e.get("images"):
             issues.append((eid, "no screenshot attached"))
-        elif e.get("incidents") and len(e["images"]) != e["incidents"]:
+        elif e.get("incidents") and len(e["images"]) != e["incidents"] and e.get("source") != OBU_SOURCE:
             issues.append((eid, f"{len(e['images'])} screenshot(s) but {e['incidents']} incident(s) — fine if intended"))
         for im in e.get("images", []):
             if im["hash"] in seen and seen[im["hash"]] != eid:
@@ -459,3 +459,158 @@ def template_rate(path: Path) -> float | None:
                 v = ws.cell(c.row, c.column + 1).value
                 return float(v) if isinstance(v, (int, float)) else None
     return None
+
+
+# ------------------------------------------------- OBU anomalies (Missed Trips file)
+OBU_PROBLEM = "Unable to Operate OBU"
+OBU_SOURCE = "obu"
+
+
+def _as_date(v):
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    if isinstance(v, str):
+        t = v.strip()
+        for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d %b %Y", "%d-%b-%Y", "%d %B %Y"):
+            try:
+                return datetime.strptime(t, fmt).date()
+            except ValueError:
+                pass
+    return None
+
+
+def _date_value_rows(table: list[list]) -> tuple[list[tuple[date, float]], int]:
+    rows, missing = [], 0
+    has_header = bool(table) and _as_date(table[0][0] if table[0] else None) is None
+    for r in (table[1:] if has_header else table):
+        if len(r) < 2:
+            continue
+        d = _as_date(r[0])
+        if d is None:
+            continue  # "Month total", blanks
+        v = _num(r[1])
+        if v is None:
+            missing += 1
+            continue
+        rows.append((d, v))
+    return rows, missing
+
+
+def read_obu_summary(data: bytes, filename: str = "x.xlsx") -> tuple[list[tuple[date, float]], str, str]:
+    """Daily rows: [(date, total anomalies)], header A, header B.
+
+    Works with the full Missed Trips workbook (its "Daily Summary" sheet) or with any
+    workbook / CSV that simply has Date in column A and the count in column B.
+    """
+    tables: list[tuple[str, list[list]]] = []
+    if filename.lower().endswith(".csv"):
+        import csv
+        text = data.decode("utf-8-sig", errors="replace")
+        tables.append(("csv", [row for row in csv.reader(io.StringIO(text))]))
+    else:
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
+        for ws in wb.worksheets:
+            tables.append((ws.title, [list(r[:2]) for r in ws.iter_rows(values_only=True)]))
+
+    def rank(t):
+        name, tab = t
+        b1 = str(tab[0][1] if tab and len(tab[0]) > 1 else "").lower()
+        return (name != "Daily Summary", "anomal" not in b1)
+
+    formulas_unsaved = False
+    for name, tab in sorted(tables, key=rank):
+        if not tab:
+            continue
+        rows, missing = _date_value_rows(tab)
+        if rows:
+            hdr = tab[0] + [None, None]
+            a = str(hdr[0]) if hdr[0] not in (None, "") and _as_date(hdr[0]) is None else "Date"
+            b = str(hdr[1]) if hdr[1] not in (None, "") and _num(hdr[1]) is None else "Total Anomalies"
+            return rows, a, b
+        if missing:
+            formulas_unsaved = True
+    if formulas_unsaved:
+        raise ValueError("The numbers in column B aren't saved in this file (they're formulas Excel hasn't "
+                         "calculated). Open it in Excel, press Save, and upload it again.")
+    raise ValueError("Couldn't find dates in column A with numbers in column B.")
+
+
+def _font(size: int, bold: bool):
+    from PIL import ImageFont
+    names = (["calibrib.ttf", "Carlito-Bold.ttf", "DejaVuSans-Bold.ttf"] if bold
+             else ["calibri.ttf", "Carlito-Regular.ttf", "DejaVuSans.ttf"])
+    for n in names:
+        for base in ("", "C:/Windows/Fonts/", "/usr/share/fonts/truetype/crosextra/",
+                     "/usr/share/fonts/truetype/dejavu/"):
+            try:
+                return ImageFont.truetype(base + n, size)
+            except OSError:
+                pass
+    return ImageFont.load_default(size=size)
+
+
+def render_obu_image(d: date, total, hdr_a: str = "Date", hdr_b: str = "Total Anomalies") -> Image.Image:
+    """Same little two-cell table the macro pastes on each date sheet."""
+    from PIL import ImageDraw
+    s = 3                                  # draw large so it stays sharp when shrunk
+    fb, fr = _font(16 * s, True), _font(16 * s, False)
+    a2, b2 = d.isoformat(), (str(int(total)) if float(total).is_integer() else str(total))
+    meas = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    tw = lambda t, f: meas.textbbox((0, 0), t, font=f)[2]
+    pad = 14 * s
+    wa = max(tw(hdr_a, fb), tw(a2, fr)) + 2 * pad
+    wb_ = max(tw(hdr_b, fb), tw(b2, fr)) + 2 * pad
+    rh = 40 * s
+    img = Image.new("RGB", (wa + wb_ + 1, 2 * rh + 1), "white")
+    dr = ImageDraw.Draw(img)
+    dr.rectangle([0, 0, wa + wb_, rh], fill=(243, 243, 243))
+    grey = (200, 200, 200)
+    for y in (0, rh, 2 * rh):
+        dr.line([(0, y), (wa + wb_, y)], fill=grey, width=s)
+    for x in (0, wa, wa + wb_):
+        dr.line([(x, 0), (x, 2 * rh)], fill=grey, width=s)
+    cy = lambda row: row * rh + rh // 2
+    dr.text((pad // 2, cy(0)), hdr_a, font=fb, fill="black", anchor="lm")
+    dr.text((wa + wb_ - pad // 2, cy(0)), hdr_b, font=fb, fill="black", anchor="rm")
+    dr.text((pad // 2, cy(1)), a2, font=fr, fill="black", anchor="lm")
+    dr.text((wa + wb_ - pad // 2, cy(1)), b2, font=fr, fill="black", anchor="rm")
+    return img
+
+
+def merge_obu(store: Store, entries: list[dict], rows: list[tuple[date, float]], month: str,
+              category: str, problem: str, fine_km, hdr_a: str, hdr_b: str) -> dict:
+    """Add one entry per day; re-importing updates the same days instead of duplicating."""
+    y, m = map(int, month.split("-"))
+    key = lambda e: (e["category"], _clean(e.get("problem", "")).casefold(), e.get("date"))
+    existing = {key(e): e for e in entries}
+    res = {"added": 0, "updated": 0, "unchanged": 0, "skipped_zero": 0, "other_month": 0}
+    for d, total in rows:
+        if (d.year, d.month) != (y, m):
+            res["other_month"] += 1
+            continue
+        if not total:
+            res["skipped_zero"] += 1
+            continue
+        k = (category, _clean(problem).casefold(), d.isoformat())
+        e = existing.get(k)
+        if e and e.get("incidents") == total and e.get("fine_km") == fine_km and e.get("images"):
+            res["unchanged"] += 1
+            continue
+        name, h = store.add_image(render_obu_image(d, total, hdr_a, hdr_b))
+        if e:
+            e.update({"incidents": total, "fine_km": fine_km, "images": [{"file": name, "hash": h}]})
+            res["updated"] += 1
+        else:
+            entries.append({
+                "id": uuid.uuid4().hex[:10], "category": category, "date": d.isoformat(),
+                "problem": _clean(problem), "incidents": total, "fine_km": fine_km, "remarks": "",
+                "images": [{"file": name, "hash": h}], "source": OBU_SOURCE,
+                "created": datetime.now().isoformat(timespec="seconds"),
+            })
+            res["added"] += 1
+    return res
