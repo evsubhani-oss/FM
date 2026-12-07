@@ -8,6 +8,7 @@ import uuid
 import zipfile
 from datetime import date, datetime
 
+import openpyxl
 import pandas as pd
 import streamlit as st
 from PIL import Image
@@ -178,6 +179,51 @@ with st.sidebar:
             for w in warns:
                 st.warning(w)
 
+    with st.expander("Import OBU anomalies (Missed Trips file)"):
+        st.caption("Reads the Daily Summary sheet and adds one penalty per day, with the same "
+                   "Date / Total Anomalies picture the macro makes. Importing again updates those days "
+                   "instead of adding them twice.")
+        obu = st.file_uploader("Missed Trips workbook, or any sheet with Date in column A and Total Anomalies in column B",
+                               type=["xlsx", "csv"], key="obu")
+        if obu is not None:
+            try:
+                import warnings
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    obu_rows, hdr_a, hdr_b = core.read_obu_summary(obu.getvalue(), obu.name)
+            except ValueError as err:
+                st.error(str(err))
+                obu_rows = []
+            in_month = [(d, t) for d, t in obu_rows if d.strftime("%Y-%m") == month]
+            if obu_rows and not in_month:
+                st.warning(f"None of the dates in this file are in {month_label(month)}. "
+                           "Pick the right month at the top of the sidebar.")
+            if in_month:
+                st.dataframe(pd.DataFrame([{"Date": d.strftime("%d %b"), hdr_b: t} for d, t in in_month]),
+                             hide_index=True, height=200)
+                cats_now = list(core.category_pairs(openpyxl.load_workbook(store.template_path)).keys()) \
+                    if store.template_path.exists() else []
+                if not cats_now:
+                    st.info("Set the workbook layout first.")
+                else:
+                    drv = next((c for c in cats_now if "driver" in c.lower()), cats_now[0])
+                    o_cat = st.selectbox("Add to sheet", cats_now, index=cats_now.index(drv), key="obu_cat")
+                    o_prob = st.text_input("Problem statement", value=core.OBU_PROBLEM, key="obu_prob")
+                    cat_now = core.build_catalogue(store.template_path, store.load())
+                    known_fine = cat_now.get(o_cat, {}).get(core._clean(o_prob))
+                    o_fine = st.number_input("Fine (KM) per anomaly", min_value=0.0, step=1.0,
+                                             value=float(known_fine) if known_fine not in (None, "") else None,
+                                             placeholder="enter KM", key="obu_fine")
+                    if st.button("Add / update OBU days", disabled=o_fine is None or not o_prob.strip()):
+                        cur = store.load()
+                        fine_v = int(o_fine) if float(o_fine).is_integer() else o_fine
+                        res = core.merge_obu(store, cur, in_month, month, o_cat, o_prob, fine_v, hdr_a, hdr_b)
+                        store.save(cur, f"OBU import {res['added']} new {res['updated']} updated")
+                        st.success(f"Added {res['added']}, updated {res['updated']}, "
+                                   f"unchanged {res['unchanged']}"
+                                   + (f", skipped {res['skipped_zero']} day(s) with 0" if res["skipped_zero"] else "")
+                                   + ".")
+
     st.divider()
     rate_default = settings.get("rate") or core.template_rate(store.template_path) or 0.0
     rate = st.number_input("Adjusted rate (PKR per KM)", value=float(rate_default), format="%.6f",
@@ -203,7 +249,7 @@ if not store.template_path.exists():
 
 entries = store.load()
 catalogue = core.build_catalogue(store.template_path, entries)
-import openpyxl  # noqa: E402
+
 
 categories = list(core.category_pairs(openpyxl.load_workbook(store.template_path)).keys())
 first_day, last_day = month_bounds(month)
