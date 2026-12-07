@@ -27,8 +27,8 @@ from PIL import Image
 DATA_ROOT = Path(__file__).parent / "data"
 FIRST_DATA_ROW = 4           # row of "Sr. # 1" in every category sheet
 PIC_BLOCK_ROWS = 10          # each pair of pictures takes 10 rows
-PIC_MAX_W_IN = 3.00          # picture box (from the note in K2)
-PIC_MAX_H_IN = 2.20          # a little taller than 1.75" so portrait screenshots stay readable
+PIC_W_IN = 3.00              # every picture is exactly this size (note in K2 of the Pics sheets)
+PIC_H_IN = 1.75
 MAX_STORED_PX = 1200         # downscale big screenshots to keep the workbook small
 HISTORY_KEEP = 60
 
@@ -392,13 +392,11 @@ def _write_pics(ws, pics: list[Path]) -> None:
     for n, path in enumerate(pics, start=1):
         row0, col0, lr, lc = pic_slot(n)
         img = XLImage(str(path))
-        with Image.open(path) as p:
-            w, h = p.size
-        scale = min(PIC_MAX_W_IN * 96 / w, PIC_MAX_H_IN * 96 / h)
-        wpx, hpx = int(w * scale), int(h * scale)
-        img.width, img.height = wpx, hpx
+        # fixed size for every picture (the note in K2): 3.00" wide x 1.75" high, stretched to fit
+        w_emu, h_emu = int(PIC_W_IN * 914400), int(PIC_H_IN * 914400)
+        img.width, img.height = int(PIC_W_IN * 96), int(PIC_H_IN * 96)
         marker = AnchorMarker(col=col0, colOff=pixels_to_EMU(6), row=row0, rowOff=pixels_to_EMU(4))
-        img.anchor = OneCellAnchor(_from=marker, ext=XDRPositiveSize2D(pixels_to_EMU(wpx), pixels_to_EMU(hpx)))
+        img.anchor = OneCellAnchor(_from=marker, ext=XDRPositiveSize2D(w_emu, h_emu))
         ws.add_image(img)
         lab = ws.cell(lr, lc, n)
         lab.alignment = openpyxl.styles.Alignment(horizontal="right")
